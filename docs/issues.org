@@ -279,7 +279,7 @@ ERT: =spectreshell-explore-stderr-test.el= の 4 本
 =vim -u NONE= → =:q!= のあと画面の非空行は 9 行で、すべて eshell の
 本来の内容 (vim の残骸なし)。
 
-** WAIT M-17: eshell パイプの最終段に入力が届かず、端末クエリの応答が stdin に混入する
+** TODO M-17: eshell パイプの最終段に入力が届かず、端末クエリの応答が stdin に混入する
 対象: =spectreshell-eshell.el= (=--force-pty-output=)
 
 =... | fzf= や =... | less= が使えない (F-apps-11、3/3 回)。
@@ -345,6 +345,56 @@ F-apps-12 (端末クエリの応答が前段データに混入) だけなら「�
 では応答を送らない」緩和が可能だが、応答待ちの子が固まる恐れがあるので
 候補としてのみ記す。非パイプのコマンドは stdin も pty で影響は無い
 (=process-tty-name 'stdin= で確認)。
+
+設計判断 (2026-11-29): デマルチプレクサを入れる。ただし前段データと
+キー入力を 1 本の pipe に多重化せず、キー入力を別経路で送る。L-39 も
+同じ変更で直す。
+
+1 本の pipe に多重化しない理由: eshell は前段が終わると最終段へ
+=process-send-eof= を送る (Emacs 31.1 =esh-io.el= 698 行)。batch の
+=make-process= で =(pipe . pty)= の子に EOF を送った後の
+=process-send-string= はエラーにならないが、子は既に EOF を受けてい
+てその後の入力は届かない (実測)。多重化するには EOF と
+=esh-io.el= 745 行の送信、さらに =esh-mode.el= が最終段に書く経路
+(450 / 649 / 689 / 1006 行) をすべてフレーム化する advice が要り、
+1 か所漏れると流れ全体が壊れる。子の stdin も helper の複製になり、
+0x03 や行長がそのまま渡るかが helper の実装に依存する。
+
+設計 (未実装):
+
+- パイプ最終段 (eshell の =(pipe . nil)=) に限り、Zig 製の helper 実
+  行ファイルを起動し、helper が実コマンドを fork する。非パイプの経路
+  は変えない。
+- helper は自前の pty を開き、子で =setsid= と =TIOCSCTTY= をして
+  から exec する。子の stdin は helper の stdin (eshell の pipe) を
+  そのまま継ぎ、stderr も継ぐ。stdout は自前の pty の slave。
+- キー入力・端末応答・リサイズは、Emacs が 0700 の一時ディレクトリ
+  で listen する unix socket (=make-network-process :family 'local=)
+  で helper に送り、helper が自前の pty の master に書く。差し替える
+  のは =spectreshell-eshell.el= の send-fn と
+  =set-process-window-size= の呼び出し。
+- Emacs と helper の間は =(pipe . pipe)= にし、出力が行規律を 2 回
+  通らないようにする。この経路では =/bin/sh= と =stty= のラッパを使
+  わず、helper が termios (=sane= 相当と erase / kill) とサイズを設
+  定してから exec する。子の最初の ioctl より前にサイズを与える保証
+  (L-23) はこれで保つ。
+- helper は SIGINT / SIGTERM / SIGHUP などを子のプロセスグループへ転
+  送し、子の終了ステータスを引き継ぐ (シグナル死なら同じシグナルで死
+  ぬ)。
+- L-23 が退けたのは入力側を pty にする案で、この設計は入力側を pipe
+  のまま保つので当たらない。
+
+受け入れ基準: 上の比較表のうち「 =read -r x < /dev/tty= に send」
+だけが「届く」に変わり、他の行は =(pipe . pty)= 現状の列のままであ
+ること。加えて CPR の再現コマンドで応答が前段データに混ざらないこと
+と、L-39 の =true | sh -c 'exec 3</dev/tty && echo ok'= が macOS で
+=ok= を返すこと。Linux と macOS の両方で確かめる。
+
+未確認: macOS の Emacs で =make-network-process :family 'local= が
+使えるか、 =$TMPDIR= の下の socket パスが =sun_path= の上限 (104 バ
+イト) に収まるか。実装の最初に確かめる。接続前に打たれたキーの扱い、
+socket の後始末 (Emacs の異常終了時を含む)、helper 経由での
+=C-c C-c= の挙動も実装時に決める。
 
 ** DONE M-27: semi-char で C-x / M-x / C-u / C-y / C-c を子へ送る手段が無く、C-c C-c が SIGINT になって Claude Code が 2 回押しの確認を経ずに即終了する
 対象: =spectreshell.el= (=spectreshell-semi-char-mode-map=)
@@ -2139,6 +2189,9 @@ open で制御端末になるので open は成功するが、M-17 のとおり�
 M-17 (最終段に入力が届かない) と同じ構造 (入力側を pty にしない設計)
 の帰結なので、対処を考えるなら一緒に扱う。L-23 で「入力側も pty にし
 て TIOCSCTTY を得る案」を採らなかった理由はそちらを参照。
+
+2026-11-29: M-17 の設計 (helper が自前の pty で =TIOCSCTTY= する)
+で一緒に直す。受け入れ基準も M-17 に含めた。
 
 ** WAIT L-40: macOS では子の pty の erase が undef で vim の backspace が効かない
 対象: =spectreshell-eshell.el= (=--wrap-command-for-pty=)
