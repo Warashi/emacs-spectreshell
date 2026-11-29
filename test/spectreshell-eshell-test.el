@@ -261,6 +261,31 @@ helper は自分の stdout と stderr が別の実体なら、子に stderr を�
       (spectreshell-eshell--channel-close channel)
       (when client (delete-process client)))))
 
+(ert-deftest spectreshell-eshell-test-channel-drops-frames-after-helper-left ()
+  "helper が切った後に送ったフレームは、エラーにせず捨てる。
+短いコマンドでは、Emacs が接続の終わりに気付く前に helper が終わり、
+その後のキー入力や端末応答の送信が失敗する。実際に切らせると、SIGPIPE
+を無視しない batch の Emacs はエラーではなくシグナルで死ぬ
+\(sysdep.c) ので、送信の失敗を差し込む。"
+  (let* ((channel (spectreshell-eshell--channel-open))
+         (client (make-network-process
+                  :name "spectreshell-test-helper-client"
+                  :family 'local
+                  :service (spectreshell-eshell--channel-path channel)
+                  :noquery t)))
+    (unwind-protect
+        (progn
+          (should (spectreshell-eshell-test--wait-until
+                   (lambda () (spectreshell-eshell--channel-client channel))))
+          (cl-letf (((symbol-function 'process-send-string)
+                     (lambda (proc _string)
+                       (error "Process %s no longer connected to pipe; closed it"
+                              (process-name proc)))))
+            (spectreshell-eshell--channel-send channel "x")
+            (spectreshell-eshell--channel-send channel "y")))
+      (spectreshell-eshell--channel-close channel)
+      (delete-process client))))
+
 (ert-deftest spectreshell-eshell-test-frames-encode-length-and-size ()
   "フレームは種別、big endian の長さかサイズ、中身の順に並ぶ。"
   (should (equal (spectreshell-eshell--frame-data "hi") "D\0\0\0\2hi"))

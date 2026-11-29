@@ -498,7 +498,7 @@ its path."
     (set-process-query-on-exit-flag client nil)
     (setf (spectreshell-eshell--channel-client channel) client)
     (dolist (frame (nreverse (spectreshell-eshell--channel-queue channel)))
-      (process-send-string client frame))
+      (spectreshell-eshell--channel-write client frame))
     (setf (spectreshell-eshell--channel-queue channel) nil)
     (spectreshell-eshell--channel-close-server channel)))
 
@@ -516,13 +516,21 @@ its path."
     (delete-process client))
   (setf (spectreshell-eshell--channel-queue channel) nil))
 
+(defun spectreshell-eshell--channel-write (client frame)
+  "Write FRAME to CLIENT, dropping it if the helper has already gone.
+A short-lived child lets the helper exit before Emacs has noticed the
+connection closing, and `process-send-string' then signals; input for
+a child that no longer exists has nowhere to go."
+  (when (process-live-p client)
+    (condition-case nil
+        (process-send-string client frame)
+      (error (delete-process client)))))
+
 (defun spectreshell-eshell--channel-send (channel frame)
-  "Send FRAME to CHANNEL's helper, or queue it until the helper connects.
-Dropped once the helper has gone, as `process-send-string' to a dead
-process would signal."
+  "Send FRAME to CHANNEL's helper, or queue it until the helper connects."
   (let ((client (spectreshell-eshell--channel-client channel)))
     (cond
-     ((and client (process-live-p client)) (process-send-string client frame))
+     (client (spectreshell-eshell--channel-write client frame))
      ((spectreshell-eshell--channel-server channel)
       (push frame (spectreshell-eshell--channel-queue channel))))))
 
