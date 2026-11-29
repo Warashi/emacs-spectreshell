@@ -75,6 +75,8 @@ stdenv.mkDerivation (finalAttrs: {
     runHook preCheck
     zig build test $zigDefaultCpuFlag $zigDefaultOptimizeFlag
     zig build $zigDefaultCpuFlag $zigDefaultOptimizeFlag
+    # Justfile の test-el と同じく、対話 Emacs に合わせて SIGPIPE を無視する。
+    trap "" PIPE
     HOME="$TMPDIR" emacs -Q --batch -L . -L test \
       -l test/spectreshell-module-test.el \
       -l test/spectreshell-test.el \

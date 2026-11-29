@@ -21,8 +21,10 @@ load-check: build
 # emacs-module 境界と spectreshell.el 描画エンジン・キー入力・eshell 統合の ERT テスト一式。
 # spectreshell-explore-*-test.el は探索的テストで見つけた不具合を固定した Probe。
 # 未修正のものは :expected-result :failed を付け、直したときに unexpected pass で知らせる
+# SIGPIPE を無視するのは、対話 Emacs がそうする (batch はしない、sysdep.c) のに合わせ、
+# 終わった pipe helper の socket へ書いたときにシグナルではなくエラーにするため
 test-el: build
-  emacs -Q --batch -L . -L test -l test/spectreshell-module-test.el -l test/spectreshell-test.el -l test/spectreshell-key-test.el -l test/spectreshell-key-table-test.el -l test/spectreshell-eshell-test.el -l test/spectreshell-explore-recheck-test.el -l test/spectreshell-explore-input-test.el -l test/spectreshell-explore-lifecycle-test.el -l test/spectreshell-explore-apps-test.el -l test/spectreshell-explore-geometry-test.el -l test/spectreshell-explore-module-test.el -l test/spectreshell-explore-stderr-test.el -f ert-run-tests-batch-and-exit
+  trap '' PIPE; emacs -Q --batch -L . -L test -l test/spectreshell-module-test.el -l test/spectreshell-test.el -l test/spectreshell-key-test.el -l test/spectreshell-key-table-test.el -l test/spectreshell-eshell-test.el -l test/spectreshell-explore-recheck-test.el -l test/spectreshell-explore-input-test.el -l test/spectreshell-explore-lifecycle-test.el -l test/spectreshell-explore-apps-test.el -l test/spectreshell-explore-geometry-test.el -l test/spectreshell-explore-module-test.el -l test/spectreshell-explore-stderr-test.el -f ert-run-tests-batch-and-exit
 
 # Info マニュアルの texi を docs/spectreshell.org から再生成する。
 # 生成物の .texi をコミットしておくのは、ビルド (zig build / nix build) が
