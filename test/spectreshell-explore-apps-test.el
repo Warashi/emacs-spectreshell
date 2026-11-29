@@ -103,15 +103,19 @@ less はキーを /dev/tty から読むので、入力が pty に届かなけれ
   "端末クエリの応答はパイプ最終段の標準入力のデータに混ざらない (F-apps-12)。
 前段を 2 秒生かして、応答が届いた後にも stdin が開いているようにする。
 応答は実端末と同じく pty のエコーで画面には出るので、画面の文字では
-なく od が stdin から読んだバイトの行が前段のデータだけであることで
-判定する。混ざると行頭に応答の ESC (033) が並ぶ。"
+なく od が stdin から読んだバイトで判定する。混ざると od の出力に応答の
+ESC (033) が並ぶ。エコーは od の出力と同じ行の頭に ^[[1;1R として出る。"
   :expected-result :failed
   (spectreshell-eshell-test--with-eshell buf
     (spectreshell-eshell-test--send
      buf "sh -c 'seq 1 2; sleep 2' | sh -c 'printf \"\\033[6n\"; od -An -c'")
     (should (spectreshell-eshell-test--wait-for-command buf))
-    (should (spectreshell-explore-apps-test--output-line-p
-             buf "^ +1 +\\\\n +2 +\\\\n *$"))))
+    (with-current-buffer buf
+      (save-excursion
+        (goto-char (point-min))
+        (should (re-search-forward " +1 +\\\\n +2 +\\\\n *$" nil t))
+        (should-not (string-search "033" (buffer-substring (line-beginning-position)
+                                                           (line-end-position))))))))
 
 (ert-deftest spectreshell-explore-apps-test-pipe-last-stage-opens-dev-tty ()
   "パイプ最終段の子は /dev/tty を開ける (L-39)。
