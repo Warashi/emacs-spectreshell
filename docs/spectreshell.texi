@@ -159,9 +159,15 @@ zig build            # zig-out/lib/libspectreshell.so ほかを生成
 同梱 terminfo データベースの
 ディレクトリ。既定の @code{nil} ならロード位置からの相対パスで自動検出
 する。
+@item @code{spectreshell-eshell-pipe-helper}
+パイプの最終段を動かす
+@code{spectreshell-pipe-helper} 実行ファイル。ロード位置からの相対パスで
+自動検出する。この段は標準入力が前段からのパイプなので、打ったキー
+は helper の pty を通して子の @code{/dev/tty} に届ける。 @code{nil} なら最終段
+は出力だけを描き、キー入力は届かない。
 @end table
 
-どちらも既定値のままで自動検出・自動フォールバックが効くため、通常は
+どれも既定値のままで自動検出・自動フォールバックが効くため、通常は
 明示設定は不要 (詳細は各変数の docstring を参照)。
 
 @code{xterm-set-window-title} を @code{t} にしていると、Emacs はコマンドのたびに

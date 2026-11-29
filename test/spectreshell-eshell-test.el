@@ -133,6 +133,130 @@ BODY がエラーで抜けても確実に kill する。"
           (should (member text lines)))))))
 
 ;; ---------------------------------------------------------------------
+;; パイプ最終段の helper (issues.org の M-17)
+;; ---------------------------------------------------------------------
+
+(defun spectreshell-eshell-test--lines (buffer)
+  "BUFFER の各行を、行末の空白を落として返す。"
+  (with-current-buffer buffer
+    (mapcar #'string-trim-right (split-string (buffer-string) "\n"))))
+
+(ert-deftest spectreshell-eshell-test-pipe-helper-is-found ()
+  "ビルド済みのチェックアウトでは helper が自動で見つかる。
+見つからないと以下の helper 経路のテストは従来の経路を通って緑に
+なりうるので、前提として確かめる。"
+  (should spectreshell-eshell-pipe-helper)
+  (should (file-executable-p spectreshell-eshell-pipe-helper)))
+
+(ert-deftest spectreshell-eshell-test-pipe-stage-runs-under-helper ()
+  "パイプ最終段は helper の下で、非パイプのコマンドは従来どおり動く。"
+  (spectreshell-eshell-test--with-eshell buf
+    (spectreshell-eshell-test--send buf "seq 1 2 | sleep 30")
+    (let ((proc (spectreshell-eshell-test--wait-for-foreground buf)))
+      (should (equal (car (process-command proc)) spectreshell-eshell-pipe-helper))
+      (should (eq (process-type proc) 'real))
+      (should-not (process-tty-name proc 'stdout))
+      (kill-process proc)
+      (should (spectreshell-eshell-test--wait-for-command buf)))
+    (spectreshell-eshell-test--send buf "sleep 30")
+    (let ((proc (spectreshell-eshell-test--wait-for-foreground buf)))
+      (should (equal (car (process-command proc)) "/bin/sh"))
+      (kill-process proc)
+      (should (spectreshell-eshell-test--wait-for-command buf)))))
+
+(ert-deftest spectreshell-eshell-test-pipe-stage-falls-back-without-helper ()
+  "helper が無ければ、パイプ最終段は従来の経路で出力を描く。"
+  (let ((spectreshell-eshell-pipe-helper nil))
+    (spectreshell-eshell-test--with-eshell buf
+      (spectreshell-eshell-test--send buf "printf 'a\\nb\\n' | cat")
+      (should (spectreshell-eshell-test--wait-for-command buf))
+      (let ((lines (spectreshell-eshell-test--lines buf)))
+        (should (member "a" lines))
+        (should (member "b" lines))))))
+
+(ert-deftest spectreshell-eshell-test-pipe-stage-pty-is-sane ()
+  "helper の pty は erase が DEL で、エコーと ONLCR が効いている。"
+  (spectreshell-eshell-test--with-eshell buf
+    (spectreshell-eshell-test--send buf "seq 1 2 | sh -c 'stty -a </dev/tty'")
+    (should (spectreshell-eshell-test--wait-for-command buf))
+    (with-current-buffer buf
+      (should (string-search "erase = ^?" (buffer-string)))
+      (should (string-match-p "[ \n]onlcr[ \n]" (buffer-string)))
+      (should (string-match-p "[ \n]echo[ \n]" (buffer-string))))))
+
+(ert-deftest spectreshell-eshell-test-pipe-stage-stderr-goes-through-pty ()
+  "パイプ最終段の stderr も pty を通り、各行が左端から始まる。"
+  (spectreshell-eshell-test--with-eshell buf
+    (spectreshell-eshell-test--send buf "seq 1 2 | sh -c 'echo E1 >&2; echo E2 >&2'")
+    (should (spectreshell-eshell-test--wait-for-command buf))
+    (let ((lines (spectreshell-eshell-test--lines buf)))
+      (should (member "E1" lines))
+      (should (member "E2" lines)))))
+
+(ert-deftest spectreshell-eshell-test-pipe-stage-follows-window-size ()
+  "パイプ最終段の子にも、端末のサイズの変更が pty のサイズとして届く。"
+  (spectreshell-eshell-test--with-eshell buf
+    (spectreshell-eshell-test--send
+     buf "seq 1 2 | sh -c 'echo READY; read -r x </dev/tty; stty size </dev/tty'")
+    (let ((proc (spectreshell-eshell-test--wait-for-foreground buf)))
+      (should (spectreshell-eshell-test--wait-until
+               (lambda () (member "READY" (spectreshell-eshell-test--lines buf)))))
+      (spectreshell-eshell--set-window-size proc 17 61)
+      (with-current-buffer buf
+        (funcall (spectreshell-send-fn spectreshell--current) "\r"))
+      (should (spectreshell-eshell-test--wait-for-command buf))
+      (should (member "17 61" (spectreshell-eshell-test--lines buf))))))
+
+(ert-deftest spectreshell-eshell-test-pipe-stage-cleans-up-socket ()
+  "パイプ最終段が終わると、socket のファイルも接続も残らない。"
+  (spectreshell-eshell-test--with-eshell buf
+    (spectreshell-eshell-test--send buf "seq 1 2 | cat")
+    (should (spectreshell-eshell-test--wait-for-command buf))
+    (should (spectreshell-eshell-test--wait-until
+             (lambda ()
+               (not (seq-some (lambda (proc)
+                                (string-prefix-p "spectreshell-pipe-helper-socket"
+                                                 (process-name proc)))
+                              (process-list))))))
+    (should (null (directory-files spectreshell-eshell--socket-directory
+                                   nil directory-files-no-dot-files-regexp)))))
+
+(ert-deftest spectreshell-eshell-test-channel-sends-queued-frames-on-connect ()
+  "helper が繋ぐ前に送ったフレームは、繋いだときに送った順で届く。"
+  (let* ((channel (spectreshell-eshell--channel-open))
+         (received "")
+         (client nil))
+    (should channel)
+    (unwind-protect
+        (progn
+          (spectreshell-eshell--channel-send channel "one")
+          (spectreshell-eshell--channel-send channel "two")
+          (setq client (make-network-process
+                        :name "spectreshell-test-helper-client"
+                        :family 'local
+                        :service (spectreshell-eshell--channel-path channel)
+                        :coding 'no-conversion
+                        :noquery t
+                        :filter (lambda (_proc bytes)
+                                  (setq received (concat received bytes)))))
+          (should (spectreshell-eshell-test--wait-until
+                   (lambda () (equal received "onetwo"))))
+          (spectreshell-eshell--channel-send channel "three")
+          (should (spectreshell-eshell-test--wait-until
+                   (lambda () (equal received "onetwothree"))))
+          ;; 繋いだ時点で listen をやめ、socket のファイルも消す。
+          (should-not (file-exists-p (spectreshell-eshell--channel-path channel))))
+      (spectreshell-eshell--channel-close channel)
+      (when client (delete-process client)))))
+
+(ert-deftest spectreshell-eshell-test-frames-encode-length-and-size ()
+  "フレームは種別、big endian の長さかサイズ、中身の順に並ぶ。"
+  (should (equal (spectreshell-eshell--frame-data "hi") "D\0\0\0\2hi"))
+  (should (equal (spectreshell-eshell--frame-data (make-string 300 ?x))
+                 (concat "D\0\0\1\54" (make-string 300 ?x))))
+  (should (equal (spectreshell-eshell--frame-resize 24 300) "W\0\30\1\54")))
+
+;; ---------------------------------------------------------------------
 ;; semi-char モードの出入り
 ;; ---------------------------------------------------------------------
 
@@ -440,7 +564,8 @@ Claude Code などは raw モードで C-c を自分で解釈し、2 回押し�
 (ert-deftest spectreshell-eshell-test-window-size-change-resizes-terminal-and-pty ()
   "ウィンドウサイズ変化で端末と PTY の両方が新サイズになる。
 バッファをウィンドウに出さずに検証するため、追従先ウィンドウの決定と
-その計測、および set-process-window-size をスタブする。"
+その計測、および pty へのサイズの通知
+\(`spectreshell-eshell--set-window-size') をスタブする。"
   (with-temp-buffer
     (let ((obj (spectreshell-start (current-buffer) 24 80 #'ignore))
           (pty-size nil))
@@ -449,7 +574,7 @@ Claude Code などは raw モードで C-c を自分で解釈し、2 回押し�
                  (lambda (_buffer) 'fake-window))
                 ((symbol-function 'window-body-height) (lambda (_w) 30))
                 ((symbol-function 'window-max-chars-per-line) (lambda (_w) 100))
-                ((symbol-function 'set-process-window-size)
+                ((symbol-function 'spectreshell-eshell--set-window-size)
                  (lambda (_proc rows cols) (setq pty-size (cons rows cols)))))
         (spectreshell-eshell--window-size-change 'fake-window)
         (should (= (spectreshell-rows obj) 30))
@@ -500,7 +625,7 @@ hook はバッファを表示する各ウィンドウについて呼ばれるの
       (let ((obj (spectreshell-start buf 5 5 #'ignore))
             (pty-size nil))
         (setq spectreshell-eshell--terminals (list (cons 'fake-proc obj)))
-        (cl-letf (((symbol-function 'set-process-window-size)
+        (cl-letf (((symbol-function 'spectreshell-eshell--set-window-size)
                    (lambda (_proc rows cols) (setq pty-size (cons rows cols)))))
           ;; 下のウィンドウについて呼ばれても、選択中の上のウィンドウが勝つ。
           (spectreshell-eshell--window-size-change bottom)
@@ -532,7 +657,7 @@ pty と食い違う。"
                  (lambda (_buffer) 'fake-window))
                 ((symbol-function 'window-body-height) (lambda (_w) 0))
                 ((symbol-function 'window-max-chars-per-line) (lambda (_w) 0))
-                ((symbol-function 'set-process-window-size)
+                ((symbol-function 'spectreshell-eshell--set-window-size)
                  (lambda (_proc rows cols) (setq pty-size (cons rows cols)))))
         (spectreshell-eshell--window-size-change 'fake-window)
         (should (= (spectreshell-rows obj) 24))
@@ -543,7 +668,7 @@ pty と食い違う。"
                  (lambda (_buffer) 'fake-window))
                 ((symbol-function 'window-body-height) (lambda (_w) 30))
                 ((symbol-function 'window-max-chars-per-line) (lambda (_w) 0))
-                ((symbol-function 'set-process-window-size)
+                ((symbol-function 'spectreshell-eshell--set-window-size)
                  (lambda (_proc rows cols) (setq pty-size (cons rows cols)))))
         (spectreshell-eshell--window-size-change 'fake-window)
         (should (= (spectreshell-rows obj) 24))
@@ -564,7 +689,7 @@ pty と食い違う。"
                  (lambda (_buffer) 'fake-window))
                 ((symbol-function 'window-body-height) (lambda (_w) 30))
                 ((symbol-function 'window-max-chars-per-line) (lambda (_w) 100))
-                ((symbol-function 'set-process-window-size)
+                ((symbol-function 'spectreshell-eshell--set-window-size)
                  (lambda (proc rows cols) (push (list proc rows cols) pty-sizes))))
         (spectreshell-eshell--window-size-change 'fake-window)
         (should (= (spectreshell-rows background) 30))
@@ -612,7 +737,7 @@ Emacs 標準の `window--adjust-process-windows' は、プロセスのバッフ�
               (let ((obj (spectreshell-start buf 5 5 #'ignore))
                     (pty-size nil))
                 (setq spectreshell-eshell--terminals (list (cons 'fake-proc obj)))
-                (cl-letf (((symbol-function 'set-process-window-size)
+                (cl-letf (((symbol-function 'spectreshell-eshell--set-window-size)
                            (lambda (_proc rows cols) (setq pty-size (cons rows cols)))))
                   (run-hook-with-args 'after-delete-frame-functions (selected-frame))
                   (should (= (spectreshell-rows obj) (window-body-height top)))

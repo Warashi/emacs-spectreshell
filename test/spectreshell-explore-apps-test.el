@@ -4,7 +4,7 @@
 ;; 見つけた欠陥のうち、batch Emacs でも再現できるものを固定したファイル。
 ;; 起票時は `:expected-result :failed' の Probe だったが、L-24 の修正で
 ;; 通常の期待に反転済み (回帰テストとして残す)。パイプ最終段の入力の節は
-;; M-17 の受け入れ基準で、未修正の項目に `:expected-result :failed' を付ける。
+;; M-17 の受け入れ基準で、M-17 / L-39 の修正で通常の期待に反転済み。
 ;; 観察の記録は docs/issues.org の該当項目を参照 (2026-09-05 の探索的テスト)。
 
 (require 'ert)
@@ -68,7 +68,6 @@ ESC の落ちた \"OD\" が素の文字として届く。"
 
 (ert-deftest spectreshell-explore-apps-test-pipe-last-stage-reads-dev-tty ()
   "パイプ最終段の子が /dev/tty から読むと、打ったキーが届く (F-apps-11)。"
-  :expected-result :failed
   (spectreshell-eshell-test--with-eshell buf
     (spectreshell-eshell-test--send
      buf "seq 1 2 | sh -c 'read -r x < /dev/tty; echo GOT=[$x]'")
@@ -81,7 +80,6 @@ ESC の落ちた \"OD\" が素の文字として届く。"
   "パイプ最終段の less は q で終わる (F-apps-11)。
 less はキーを /dev/tty から読むので、入力が pty に届かなければ q も
 届かず、SIGINT も無視するので抜けられない。"
-  :expected-result :failed
   (spectreshell-eshell-test--with-eshell buf
     (spectreshell-eshell-test--send buf "seq 1 3 | less")
     (should (spectreshell-eshell-test--wait-for-foreground buf))
@@ -91,7 +89,6 @@ less はキーを /dev/tty から読むので、入力が pty に届かなけれ
 
 (ert-deftest spectreshell-explore-apps-test-pipe-last-stage-c-c-c-c-interrupts ()
   "パイプ最終段の子も C-c C-c で tty ドライバの SIGINT を受けて終わる。"
-  :expected-result :failed
   (spectreshell-eshell-test--with-eshell buf
     (spectreshell-eshell-test--send buf "seq 1 2 | sh -c 'echo READY; sleep 30'")
     (should (spectreshell-eshell-test--wait-for-foreground buf))
@@ -105,7 +102,6 @@ less はキーを /dev/tty から読むので、入力が pty に届かなけれ
 応答は実端末と同じく pty のエコーで画面には出るので、画面の文字では
 なく od が stdin から読んだバイトで判定する。混ざると od の出力に応答の
 ESC (033) が並ぶ。エコーは od の出力と同じ行の頭に ^[[1;1R として出る。"
-  :expected-result :failed
   (spectreshell-eshell-test--with-eshell buf
     (spectreshell-eshell-test--send
      buf "sh -c 'seq 1 2; sleep 2' | sh -c 'printf \"\\033[6n\"; od -An -c'")
@@ -119,9 +115,8 @@ ESC (033) が並ぶ。エコーは od の出力と同じ行の頭に ^[[1;1R と
 
 (ert-deftest spectreshell-explore-apps-test-pipe-last-stage-opens-dev-tty ()
   "パイプ最終段の子は /dev/tty を開ける (L-39)。
-Linux は開いた時点で制御端末になるので通る。macOS は Emacs が
-`(pipe . pty)' の子に制御端末を与えず ENXIO になる。"
-  :expected-result (if (eq system-type 'darwin) :failed :passed)
+macOS では、Emacs が `(pipe . pty)' の子に制御端末を与えないので
+ENXIO になっていた。"
   (spectreshell-eshell-test--with-eshell buf
     (spectreshell-eshell-test--send buf "true | sh -c 'exec 3</dev/tty && echo ok'")
     (should (spectreshell-eshell-test--wait-for-command buf))

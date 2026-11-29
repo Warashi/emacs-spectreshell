@@ -270,6 +270,12 @@ eat-eshell-mode と同様の接続方式:
   持たず、次の段への plain pipe のままでよい。ただし接続先は
   ジョブごとに独立した端末領域なので、 ~cmd &~ の背景ジョブと前景
   ジョブが同じバッファで同時に走ってよい。
+- パイプの最終段は標準入力が前段からのパイプなので、Emacs と子の間に
+  ~spectreshell-pipe-helper~ を挟む。helper が自前の pty を開いて子の
+  制御端末にし、キー入力・端末応答・サイズは Emacs が listen する
+  unix socket で helper に送って pty の master に書かせる。Emacs と
+  helper の間は ~(pipe . pipe)~ にし、出力が行規律を 2 回通らない
+  ようにする。理由と却下した案は ~docs/issues.org~ の M-17。
 - 起動時に process-filter を spectreshell のフィルタに差し替え、
   環境変数 ~TERM=xterm-ghostty~ と ~TERMINFO~ (同梱 terminfo への
   パス) を注入する。

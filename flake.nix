@@ -77,6 +77,8 @@
                           (error "artifact-smoke: unexpected buffer contents: %S" (buffer-string)))
                         (unless spectreshell-terminfo-directory
                           (error "artifact-smoke: terminfo not auto-detected"))
+                        (unless spectreshell-eshell-pipe-helper
+                          (error "artifact-smoke: pipe helper not auto-detected"))
                         (message "artifact-smoke OK"))))'
                 touch $out
               '';

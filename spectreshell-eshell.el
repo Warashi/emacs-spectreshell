@@ -29,6 +29,7 @@
 
 ;;; Code:
 
+(require 'cl-lib)
 (require 'esh-proc)
 (require 'esh-mode)
 ;; Only to reach `eshell-visual-command-p' below, so it is guaranteed to
@@ -213,7 +214,7 @@ pty had already been told the new one."
     (pcase-dolist (`(,proc . ,obj) spectreshell-eshell--terminals)
       (unless (and (= rows (spectreshell-rows obj)) (= cols (spectreshell-cols obj)))
         (spectreshell-resize obj rows cols)
-        (set-process-window-size proc rows cols)))))
+        (spectreshell-eshell--set-window-size proc rows cols)))))
 
 (defun spectreshell-eshell--frame-deleted (_frame)
   "Resize the spectreshell terminals of every buffer to their window.
@@ -268,13 +269,7 @@ matches the size the child's very first ioctl already saw."
       (pcase-let* ((`(,rows . ,cols) size)
                    (obj (spectreshell-start
                          buffer rows cols
-                         ;; The final feed can still carry :responses
-                         ;; (e.g. a DSR reply) after PROC already died;
-                         ;; writing to a dead process would signal from
-                         ;; inside the process filter.
-                         (lambda (bytes)
-                           (when (process-live-p proc)
-                             (process-send-string proc bytes)))
+                         (lambda (bytes) (spectreshell-eshell--send proc bytes))
                          background)))
         (process-put proc 'spectreshell-eshell-terminal obj)
         ;; PROC's output must reach `spectreshell-feed' as exact raw bytes
@@ -285,7 +280,7 @@ matches the size the child's very first ioctl already saw."
         (set-process-coding-system proc 'no-conversion 'no-conversion)
         (set-process-filter proc #'spectreshell-eshell--filter)
         (set-process-sentinel proc #'spectreshell-eshell--sentinel)
-        (set-process-window-size proc rows cols)
+        (spectreshell-eshell--set-window-size proc rows cols)
         ;; Otherwise `window--adjust-process-windows' gives the pty the
         ;; smallest window's size, which need not be the window
         ;; `spectreshell-eshell--window' sized the terminal to.
@@ -321,6 +316,8 @@ binding re-enters `spectreshell-semi-char-mode', which is meaningless
 no terminal to send to -- with nothing left running.  Turning it off
 per foreground job instead would take that entry point away from a
 background job still drawing into the buffer."
+  (when-let* ((channel (process-get proc 'spectreshell-eshell-channel)))
+    (spectreshell-eshell--channel-close channel))
   (when-let* ((obj (process-get proc 'spectreshell-eshell-terminal)))
     (process-put proc 'spectreshell-eshell-terminal nil)
     (if (buffer-live-p (spectreshell-buffer obj))
@@ -389,6 +386,186 @@ job."
     (eshell-sentinel proc string)))
 
 ;; ---------------------------------------------------------------------
+;; Pipeline last stage: input through the pipe helper
+;; ---------------------------------------------------------------------
+
+(defconst spectreshell-eshell--pipe-helper-candidate-paths
+  '(;; A local `zig build'/`just build' checkout.
+    "zig-out/libexec/spectreshell-pipe-helper"
+    ;; The nix package layout, "$out/share/emacs/site-lisp" -> "$out".
+    "../../../libexec/spectreshell-pipe-helper")
+  "Paths to probe for the pipe helper executable.
+Each is relative to the directory `spectreshell.el' was loaded from.")
+
+(defun spectreshell-eshell--detect-pipe-helper ()
+  "Return the pipe helper executable found near this library, or nil."
+  (when-let* ((lib (locate-library "spectreshell"))
+              (dir (file-name-directory lib)))
+    (seq-find #'file-executable-p
+              (mapcar (lambda (rel) (expand-file-name rel dir))
+                      spectreshell-eshell--pipe-helper-candidate-paths))))
+
+(defcustom spectreshell-eshell-pipe-helper (spectreshell-eshell--detect-pipe-helper)
+  "The `spectreshell-pipe-helper' executable, or nil.
+A pipeline's last stage reads its input from the previous stage over a
+pipe, so what the user types cannot reach it through that same pipe;
+it runs under this helper instead, which gives it a pty of its own and
+writes the typing into it (docs/issues.org M-17).  Auto-detected when
+this library loads, for both a local `zig build' checkout and the nix
+package.  Nil makes a pipeline's last stage show its output in a
+terminal but receive no input, as before the helper existed."
+  :type '(choice (const :tag "No helper" nil) file))
+
+(defconst spectreshell-eshell--socket-path-max 103
+  "Longest socket path, in bytes, every supported platform accepts.
+macOS's `sun_path' is 104 bytes including the terminating NUL; Linux's
+is 108.")
+
+(defvar spectreshell-eshell--socket-directory nil
+  "Private (0700) directory holding this session's helper sockets, or nil.")
+
+(defvar spectreshell-eshell--socket-counter 0
+  "Number of the last helper socket created in this session.")
+
+(cl-defstruct (spectreshell-eshell--channel
+               (:constructor spectreshell-eshell--channel-create)
+               (:copier nil))
+  "The input path from Emacs to one pipe helper.
+PATH is the socket file the helper connects to, SERVER the process
+listening on it until the helper does, CLIENT the accepted connection,
+and QUEUE the frames (newest first) sent before it existed."
+  path server client queue)
+
+(defun spectreshell-eshell--delete-socket-directory ()
+  "Delete `spectreshell-eshell--socket-directory' and what is left in it.
+Member of `kill-emacs-hook' once the directory exists.  Sockets of
+helpers still running then are removed with it; Emacs killed without
+running the hook leaves the directory behind."
+  (when spectreshell-eshell--socket-directory
+    (ignore-errors (delete-directory spectreshell-eshell--socket-directory t))
+    (setq spectreshell-eshell--socket-directory nil)))
+
+(defun spectreshell-eshell--socket-path ()
+  "Return a fresh socket path, or nil if it would be too long to bind."
+  (unless (and spectreshell-eshell--socket-directory
+               (file-directory-p spectreshell-eshell--socket-directory))
+    ;; `make-temp-file' creates the directory 0700, so no other user can
+    ;; connect and type into the child.
+    (setq spectreshell-eshell--socket-directory
+          (make-temp-file "spectreshell-" t))
+    (add-hook 'kill-emacs-hook #'spectreshell-eshell--delete-socket-directory))
+  (let ((path (expand-file-name
+               (number-to-string (cl-incf spectreshell-eshell--socket-counter))
+               spectreshell-eshell--socket-directory)))
+    (and (<= (string-bytes (encode-coding-string path (or file-name-coding-system
+                                                          default-file-name-coding-system)))
+             spectreshell-eshell--socket-path-max)
+         path)))
+
+(defun spectreshell-eshell--channel-open ()
+  "Listen on a new helper socket and return its channel, or nil.
+Nil when there is no helper or the socket path would be too long, so
+that the caller falls back to running the stage without it."
+  (when-let* ((spectreshell-eshell-pipe-helper)
+              (path (spectreshell-eshell--socket-path)))
+    (let ((channel (spectreshell-eshell--channel-create :path path)))
+      (setf (spectreshell-eshell--channel-server channel)
+            (make-network-process
+             :name "spectreshell-pipe-helper-socket"
+             :server t
+             :family 'local
+             :service path
+             :coding 'no-conversion
+             :noquery t
+             :log (lambda (_server client _message)
+                    (spectreshell-eshell--channel-accept channel client))))
+      channel)))
+
+(defun spectreshell-eshell--channel-accept (channel client)
+  "Make CLIENT, the helper's connection, CHANNEL's input path.
+Frames queued before it connected go out first, in order.  The
+listening socket is closed right away: only the one helper was given
+its path."
+  (if (spectreshell-eshell--channel-client channel)
+      (delete-process client)
+    ;; Emacs gives an accepted connection a buffer of its own even when
+    ;; the server has none; nothing is ever read from the helper here.
+    (let ((buffer (process-buffer client)))
+      (set-process-buffer client nil)
+      (when (buffer-live-p buffer) (kill-buffer buffer)))
+    (set-process-filter client #'ignore)
+    (set-process-sentinel client #'ignore)
+    (set-process-query-on-exit-flag client nil)
+    (setf (spectreshell-eshell--channel-client channel) client)
+    (dolist (frame (nreverse (spectreshell-eshell--channel-queue channel)))
+      (process-send-string client frame))
+    (setf (spectreshell-eshell--channel-queue channel) nil)
+    (spectreshell-eshell--channel-close-server channel)))
+
+(defun spectreshell-eshell--channel-close-server (channel)
+  "Stop listening on CHANNEL's socket and remove the socket file."
+  (when-let* ((server (spectreshell-eshell--channel-server channel)))
+    (setf (spectreshell-eshell--channel-server channel) nil)
+    (delete-process server)
+    (ignore-errors (delete-file (spectreshell-eshell--channel-path channel)))))
+
+(defun spectreshell-eshell--channel-close (channel)
+  "Release everything CHANNEL holds."
+  (spectreshell-eshell--channel-close-server channel)
+  (when-let* ((client (spectreshell-eshell--channel-client channel)))
+    (delete-process client))
+  (setf (spectreshell-eshell--channel-queue channel) nil))
+
+(defun spectreshell-eshell--channel-send (channel frame)
+  "Send FRAME to CHANNEL's helper, or queue it until the helper connects.
+Dropped once the helper has gone, as `process-send-string' to a dead
+process would signal."
+  (let ((client (spectreshell-eshell--channel-client channel)))
+    (cond
+     ((and client (process-live-p client)) (process-send-string client frame))
+     ((spectreshell-eshell--channel-server channel)
+      (push frame (spectreshell-eshell--channel-queue channel))))))
+
+(defun spectreshell-eshell--frame-data (bytes)
+  "Return the frame telling the helper to write unibyte BYTES to the pty."
+  (let ((n (length bytes)))
+    (concat (unibyte-string ?D (logand (ash n -24) 255) (logand (ash n -16) 255)
+                            (logand (ash n -8) 255) (logand n 255))
+            bytes)))
+
+(defun spectreshell-eshell--frame-resize (rows cols)
+  "Return the frame telling the helper to give the pty ROWS and COLS."
+  (unibyte-string ?W (logand (ash rows -8) 255) (logand rows 255)
+                  (logand (ash cols -8) 255) (logand cols 255)))
+
+(defun spectreshell-eshell--wrap-command-for-helper (command channel rows cols)
+  "Return a `make-process' :command list running COMMAND under the helper.
+The helper connects to CHANNEL's socket and gives COMMAND a pty of
+ROWS and COLS before exec'ing it, so the child's first ioctl already
+sees that size and there is no `stty' wrapper to run."
+  (append (list spectreshell-eshell-pipe-helper
+                (spectreshell-eshell--channel-path channel)
+                (number-to-string rows)
+                (number-to-string cols))
+          command))
+
+(defun spectreshell-eshell--send (proc bytes)
+  "Send BYTES, typed or answered for PROC's terminal, to PROC's child."
+  (if-let* ((channel (process-get proc 'spectreshell-eshell-channel)))
+      (spectreshell-eshell--channel-send channel (spectreshell-eshell--frame-data bytes))
+    ;; The final feed can still carry :responses (e.g. a DSR reply)
+    ;; after PROC already died; writing to a dead process would signal
+    ;; from inside the process filter.
+    (when (process-live-p proc)
+      (process-send-string proc bytes))))
+
+(defun spectreshell-eshell--set-window-size (proc rows cols)
+  "Tell PROC's child that its terminal is now ROWS by COLS."
+  (if-let* ((channel (process-get proc 'spectreshell-eshell-channel)))
+      (spectreshell-eshell--channel-send channel (spectreshell-eshell--frame-resize rows cols))
+    (set-process-window-size proc rows cols)))
+
+;; ---------------------------------------------------------------------
 ;; `eshell-gather-process-output' / `make-process' advice
 ;; ---------------------------------------------------------------------
 
@@ -399,6 +576,12 @@ own the terminal (docs/design.org's \"only the pipeline stage with a
 screen of its own\" simplification); left nil for every other
 concurrent pipeline stage, which keeps talking to the next stage over
 whatever plain pipe eshell itself set up.")
+
+(defvar spectreshell-eshell--pipe-channel nil
+  "The channel to run the process under the pipe helper with, or nil.
+Let-bound alongside `spectreshell-eshell--want-pty' for a pipeline's
+last stage, the one stage whose input side is a pipe from the previous
+stage rather than a pty (`spectreshell-eshell--channel-open').")
 
 (defvar spectreshell-eshell--pty-size nil
   "The (ROWS . COLS) to give the child's pty via `stty'.
@@ -487,8 +670,27 @@ Around-advice for `make-process' (ORIG ARGS); rewriting the actual
 guarantee both, regardless of eshell's own pipeline connection-type
 choice or the user's `process-connection-type' setting, since a
 process's pty-vs-pipe-ness and what actually gets exec'd into it are
-both fixed at OS-level creation time and cannot be changed afterwards."
-  (if spectreshell-eshell--want-pty
+both fixed at OS-level creation time and cannot be changed afterwards.
+
+Under `spectreshell-eshell--pipe-channel' the output side is a pipe
+instead: the pty is the helper's, and a second pty between the helper
+and Emacs would run the output through a line discipline twice."
+  (cond
+   ((and spectreshell-eshell--want-pty spectreshell-eshell--pipe-channel)
+    (let ((connection-type (plist-get args :connection-type)))
+      (apply orig (plist-put
+                   (plist-put args :connection-type
+                              (cons (if (consp connection-type)
+                                        (car connection-type)
+                                      connection-type)
+                                    'pipe))
+                   :command
+                   (spectreshell-eshell--wrap-command-for-helper
+                    (plist-get args :command)
+                    spectreshell-eshell--pipe-channel
+                    (car spectreshell-eshell--pty-size)
+                    (cdr spectreshell-eshell--pty-size))))))
+   (spectreshell-eshell--want-pty
       (apply orig (plist-put
                    (plist-put args :connection-type
                               (spectreshell-eshell--force-pty-output
@@ -497,8 +699,8 @@ both fixed at OS-level creation time and cannot be changed afterwards."
                    (spectreshell-eshell--wrap-command-for-pty
                     (plist-get args :command)
                     (car spectreshell-eshell--pty-size)
-                    (cdr spectreshell-eshell--pty-size))))
-    (apply orig args)))
+                    (cdr spectreshell-eshell--pty-size)))))
+   (t (apply orig args))))
 
 (defun spectreshell-eshell--send-input-advice (orig &rest args)
   "Type this buffer\='s pending text at the foreground job instead of at eshell.
@@ -640,7 +842,10 @@ at all.  When attaching, ORIG's own `make-process' call is arranged to
 get a pty sized and sanitized for `spectreshell-eshell--terminal-size''s
 ROWS/COLS (via `spectreshell-eshell--want-pty'/`spectreshell-eshell--pty-size'),
 and the resulting process is attached to a new spectreshell terminal of
-that same size (`spectreshell-eshell--attach').
+that same size (`spectreshell-eshell--attach').  A pipeline's last
+stage runs under `spectreshell-eshell-pipe-helper' instead, given a
+channel (`spectreshell-eshell--channel-open') that carries typing,
+responses and resizes to it for as long as the process lives.
 
 `eshell-current-subjob-p' is read here rather than left for
 `spectreshell-eshell--attach' to read itself: `eshell-do-subjob' binds
@@ -652,12 +857,22 @@ in effect for as long as ORIG is on the stack."
          (size (and attach (spectreshell-eshell--terminal-size (current-buffer))))
          (spectreshell-eshell--want-pty attach)
          (spectreshell-eshell--pty-size size)
+         (spectreshell-eshell--pipe-channel
+          (and attach (eq (bound-and-true-p eshell-in-pipeline-p) 'last)
+               (spectreshell-eshell--channel-open)))
          (process-environment (spectreshell-eshell--process-environment attach))
          (eshell-variable-aliases-list
           (if attach
               (spectreshell-eshell--variable-aliases-list)
             eshell-variable-aliases-list))
-         (proc (funcall orig command args)))
+         (proc nil))
+    (unwind-protect
+        (setq proc (funcall orig command args))
+      (when spectreshell-eshell--pipe-channel
+        (if (processp proc)
+            (process-put proc 'spectreshell-eshell-channel
+                         spectreshell-eshell--pipe-channel)
+          (spectreshell-eshell--channel-close spectreshell-eshell--pipe-channel))))
     (when (and attach (processp proc))
       (spectreshell-eshell--attach proc size background))
     proc))
