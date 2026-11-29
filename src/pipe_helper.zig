@@ -82,6 +82,9 @@ pub fn main(init: std.process.Init) void {
     child_pid = pid;
 
     installSignalHandlers();
+    // handler を入れる前に子が終わっていたら SIGCHLD は捨てられている。
+    // 最初の周回で waitpid を一度走らせる。
+    noteChild(.CHLD);
     // 子が stdin を閉じたら前段が EPIPE で気付けるように、helper 自身は
     // 前段からの pipe を手放す。
     replaceWithNull(0);
@@ -174,8 +177,9 @@ fn openSlave(master: c.fd_t) c.fd_t {
 
 /// termios には触れない。Emacs が自分の開く pty に入れる変更 (ECHO・
 /// ONLCR・VERASE を落とす) をこの pty は受けておらず、開いたばかりの
-/// pty は Linux / macOS とも `stty sane` 相当で erase は DEL、kill は
-/// ^U になっている。
+/// pty は `stty sane` 相当で erase は DEL になっている (Linux で実測、
+/// macOS は ERT の spectreshell-eshell-test-pipe-stage-pty-is-sane が
+/// 確かめる)。
 fn setSize(slave: c.fd_t, size: c.winsize) void {
     if (ioctl(slave, TIOCSWINSZ, &size) != 0) fatal("TIOCSWINSZ: {t}", .{c.errno(-1)});
 }
@@ -431,12 +435,17 @@ test "pty: 子は slave を制御端末にして /dev/tty に書け、master で
         writeAll(tty, "ok") catch c._exit(3);
         c._exit(0);
     }
+    // 子を reap する前に master を読む。制御端末を持つ session leader の
+    // exit が未読の出力を待つ OS で、親子が互いを待って止まらないように。
+    var buf: [16]u8 = undefined;
+    var n: isize = 0;
+    var fds = [_]c.pollfd{.{ .fd = master, .events = c.POLL.IN, .revents = 0 }};
+    if (c.poll(&fds, 1, 5000) == 1) n = c.read(master, &buf, buf.len);
+
     var status: c_int = 0;
     try std.testing.expectEqual(pid, c.waitpid(pid, &status, 0));
     try std.testing.expect(c.W.IFEXITED(@bitCast(status)));
     try std.testing.expectEqual(@as(u8, 0), c.W.EXITSTATUS(@bitCast(status)));
-
-    var buf: [16]u8 = undefined;
-    const n = c.read(master, &buf, buf.len);
+    try std.testing.expect(n > 0);
     try std.testing.expectEqualStrings("ok", buf[0..@intCast(n)]);
 }
