@@ -382,8 +382,13 @@ F-apps-12 (端末クエリの応答が前段データに混入) だけなら「�
   わず、helper がサイズを設定してから exec する。子の最初の ioctl よ
   り前にサイズを与える保証 (L-23) はこれで保つ。termios には触れない。
   ラッパが直していたのは Emacs が自分の pty に入れる変更 (=-echo
-  -onlcr= と VERASE の無効化) で、helper が開いた pty は Linux /
-  macOS とも既定で =sane= 相当、erase は DEL になっている。
+  -onlcr= と VERASE の無効化) で、helper が開いた pty は既定で
+  =sane= 相当、erase は DEL になっている (Linux で strace と ERT で
+  実測。macOS は ERT の =pipe-stage-pty-is-sane= が CI で確かめる)。
+  当初は helper が termios を設定する設計だったが、Zig 0.17 の
+  =std.c.tcsetattr= を glibc 2.44 に対して呼ぶと TCSETS2 が fd 0 に
+  出て ENOTTY になり (strace で実測、原因は未特定)、既定で足りるので
+  設定をやめた。
 - helper は SIGINT / SIGTERM / SIGHUP などを子のプロセスグループへ転
   送し、子の終了ステータスを引き継ぐ (シグナル死なら同じシグナルで死
   ぬ)。
