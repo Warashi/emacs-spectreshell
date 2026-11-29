@@ -60,10 +60,28 @@ pub fn build(b: *std.Build) void {
     b.installFile("LICENSE", "share/doc/spectreshell/LICENSE");
     b.installFile("THIRD-PARTY-NOTICES.org", "share/doc/spectreshell/THIRD-PARTY-NOTICES.org");
 
+    const pipe_helper_mod = b.createModule(.{
+        .root_source_file = b.path("src/pipe_helper.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const pipe_helper = b.addExecutable(.{
+        .name = "spectreshell-pipe-helper",
+        .root_module = pipe_helper_mod,
+    });
+    // PATH に出す利用者向けのコマンドではないので libexec に置く。
+    b.getInstallStep().dependOn(&b.addInstallArtifact(pipe_helper, .{
+        .dest_dir = .{ .override = .{ .custom = "libexec" } },
+    }).step);
+
     const tests = b.addTest(.{ .root_module = mod });
     const run_tests = b.addRunArtifact(tests);
+    const pipe_helper_tests = b.addTest(.{ .root_module = pipe_helper_mod });
+    const run_pipe_helper_tests = b.addRunArtifact(pipe_helper_tests);
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_tests.step);
+    test_step.dependOn(&run_pipe_helper_tests.step);
 }
 
 /// ghostty の build.zig.zon の版。ghostty は依存として組まれると git を
