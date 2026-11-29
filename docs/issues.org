@@ -316,7 +316,8 @@ L-21 / L-23 で =stty= の対象を決めたときと同じ構造の帰結。
 150f3f3 (eshell 連携の初回) から実装が同一で退行ではない (F-regress-4。
 8a839f0 / 900d340 / 3a9fe0d / 346462d の全ビルドで同じ壊れ方を実測)。
 
-ERT: なし。batch の Probe は作られておらず、上記の実端末手順のみ。
+ERT: =test/spectreshell-explore-apps-test.el= のパイプ最終段の節
+(2026-11-29 に追加)。
 
 調査結果 (2026-09-05, batch で =make-process= を直接使って実測。
 =sh -c 'stty <&1 sane rows 24 columns 80; …'= を wrapper に
@@ -360,14 +361,17 @@ F-apps-12 (端末クエリの応答が前段データに混入) だけなら「�
 1 か所漏れると流れ全体が壊れる。子の stdin も helper の複製になり、
 0x03 や行長がそのまま渡るかが helper の実装に依存する。
 
-設計 (未実装):
+設計:
 
 - パイプ最終段 (eshell の =(pipe . nil)=) に限り、Zig 製の helper 実
   行ファイルを起動し、helper が実コマンドを fork する。非パイプの経路
   は変えない。
 - helper は自前の pty を開き、子で =setsid= と =TIOCSCTTY= をして
   から exec する。子の stdin は helper の stdin (eshell の pipe) を
-  そのまま継ぎ、stderr も継ぐ。stdout は自前の pty の slave。
+  そのまま継ぐ。stdout は自前の pty の slave。stderr は helper の
+  stdout と同じ先 (eshell が分けていない) なら slave にし、別なら
+  helper の stderr を継ぐ。そのまま継ぐと、現状は pty を通っている
+  stderr が pty を迂回し、ONLCR が効かず階段状になる。
 - キー入力・端末応答・リサイズは、Emacs が 0700 の一時ディレクトリ
   で listen する unix socket (=make-network-process :family 'local=)
   で helper に送り、helper が自前の pty の master に書く。差し替える
@@ -375,9 +379,11 @@ F-apps-12 (端末クエリの応答が前段データに混入) だけなら「�
   =set-process-window-size= の呼び出し。
 - Emacs と helper の間は =(pipe . pipe)= にし、出力が行規律を 2 回
   通らないようにする。この経路では =/bin/sh= と =stty= のラッパを使
-  わず、helper が termios (=sane= 相当と erase / kill) とサイズを設
-  定してから exec する。子の最初の ioctl より前にサイズを与える保証
-  (L-23) はこれで保つ。
+  わず、helper がサイズを設定してから exec する。子の最初の ioctl よ
+  り前にサイズを与える保証 (L-23) はこれで保つ。termios には触れない。
+  ラッパが直していたのは Emacs が自分の pty に入れる変更 (=-echo
+  -onlcr= と VERASE の無効化) で、helper が開いた pty は Linux /
+  macOS とも既定で =sane= 相当、erase は DEL になっている。
 - helper は SIGINT / SIGTERM / SIGHUP などを子のプロセスグループへ転
   送し、子の終了ステータスを引き継ぐ (シグナル死なら同じシグナルで死
   ぬ)。
@@ -390,11 +396,29 @@ F-apps-12 (端末クエリの応答が前段データに混入) だけなら「�
 と、L-39 の =true | sh -c 'exec 3</dev/tty && echo ok'= が macOS で
 =ok= を返すこと。Linux と macOS の両方で確かめる。
 
-未確認: macOS の Emacs で =make-network-process :family 'local= が
-使えるか、 =$TMPDIR= の下の socket パスが =sun_path= の上限 (104 バ
-イト) に収まるか。実装の最初に確かめる。接続前に打たれたキーの扱い、
-socket の後始末 (Emacs の異常終了時を含む)、helper 経由での
-=C-c C-c= の挙動も実装時に決める。
+macOS の Emacs で =make-network-process :family 'local= が使え、
+=temporary-file-directory= は 49 バイトである (2026-11-29 の本人の確
+認、brainium の広報 task に記録)。
+
+実装時に決めたこと (2026-11-29):
+
+- helper が繋ぐ前に送ったキー入力・応答・サイズは Emacs 側に溜め、
+  繋いだときに順に流す。
+- socket はプロセスごとに作り、helper が繋いだ時点で listen をやめて
+  ファイルを消す。0700 の一時ディレクトリは =kill-emacs-hook= で消す。
+  Emacs が hook を走らせずに死んだときはディレクトリが残る。
+- =C-c C-c= は従来どおり 0x03 を送り、helper の pty の行規律に子へ
+  SIGINT を出させる。
+- helper が見つからないか、socket のパスが 103 バイトを超えるときは、
+  従来の =(pipe . pty)= の経路で動かす (出力は描くが入力は届かない)。
+- 子が終わったら helper は slave を閉じ、master の読み残しを EIO /
+  EOF まで読んでから終わる。slave を持ったまま生き残る孫がいるときは、
+  出力が 100 ミリ秒途切れた時点で終わる。
+
+状態: Linux (x86_64) では受け入れ基準の ERT が helper の経路で通り、
+helper を外すと修正前に失敗していた 4 件が失敗する (2026-11-29 に
+batch と =nix flake check= で実測)。macOS では未確認で、CI
+(macos-26) が通ってから閉じる。
 
 ** DONE M-27: semi-char で C-x / M-x / C-u / C-y / C-c を子へ送る手段が無く、C-c C-c が SIGINT になって Claude Code が 2 回押しの確認を経ずに即終了する
 対象: =spectreshell.el= (=spectreshell-semi-char-mode-map=)
@@ -2191,7 +2215,9 @@ M-17 (最終段に入力が届かない) と同じ構造 (入力側を pty に�
 て TIOCSCTTY を得る案」を採らなかった理由はそちらを参照。
 
 2026-11-29: M-17 の設計 (helper が自前の pty で =TIOCSCTTY= する)
-で一緒に直す。受け入れ基準も M-17 に含めた。
+で一緒に直す。受け入れ基準も M-17 に含めた。helper は子で =setsid=
+の後に =TIOCSCTTY= を明示的に呼ぶ (Linux のように open だけでは制御
+端末にならないため)。macOS での確認は M-17 と同じく CI で行う。
 
 ** WAIT L-40: macOS では子の pty の erase が undef で vim の backspace が効かない
 対象: =spectreshell-eshell.el= (=--wrap-command-for-pty=)
