@@ -193,6 +193,18 @@ BODY がエラーで抜けても確実に kill する。"
       (should (member "E1" lines))
       (should (member "E2" lines)))))
 
+(ert-deftest spectreshell-eshell-test-pipe-stage-keeps-redirected-stderr ()
+  "eshell が stderr を別の先へ向けたパイプ最終段では、stderr は pty を通らない。
+helper は自分の stdout と stderr が別の実体なら、子に stderr をそのまま
+継がせる。pty に向けてしまうと /dev/null へ捨てたはずの ERR が画面に出る。"
+  (spectreshell-eshell-test--with-eshell buf
+    (spectreshell-eshell-test--send
+     buf "seq 1 2 | sh -c 'echo OUT; echo ERR >&2' 2> /dev/null")
+    (should (spectreshell-eshell-test--wait-for-command buf))
+    (let ((lines (spectreshell-eshell-test--lines buf)))
+      (should (member "OUT" lines))
+      (should-not (member "ERR" lines)))))
+
 (ert-deftest spectreshell-eshell-test-pipe-stage-follows-window-size ()
   "パイプ最終段の子にも、端末のサイズの変更が pty のサイズとして届く。"
   (spectreshell-eshell-test--with-eshell buf
